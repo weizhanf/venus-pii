@@ -23,7 +23,9 @@ import polars as pl
 import pytest
 
 from venus_pii import detect, sanitize, restore
-from venus_pii.guard import PIICategory, PIILevel, _hmac_token, _DEFAULT_HMAC_KEY
+from venus_pii.guard import PIICategory, PIILevel, _hmac_token
+# 0.1.1: the library no longer has a built-in default key; tests use a fixed test key.
+_TEST_KEY = b"venus-pii-test-key"
 
 
 # ============================================================
@@ -169,6 +171,7 @@ class TestSerializationRoundtrip:
 
         # Write to parquet
         tmp = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
+        tmp.close()  # Windows: release the handle before polars writes
         try:
             result.sanitized_df.write_parquet(tmp.name)
             loaded = pl.read_parquet(tmp.name)
@@ -225,7 +228,7 @@ class TestEdgeCases:
 
         token = result.sanitized_df["姓名"][0]
         assert token.startswith("PERSON_")
-        assert len(token) == len("PERSON_") + 8  # Fixed length regardless of input
+        assert len(token) == len("PERSON_") + 16  # Fixed length regardless of input
 
     def test_special_characters_in_values(self):
         """Values with special characters should be handled."""
@@ -331,7 +334,7 @@ class TestHMACAttacks:
         """HMAC is not vulnerable to length extension attacks
         (unlike raw SHA-256). Verify that extending the input
         does not produce a predictable token."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         token_short = _hmac_token("张三", "PERSON", key)
         token_extended = _hmac_token("张三\x00\x00\x00", "PERSON", key)
 
@@ -341,16 +344,16 @@ class TestHMACAttacks:
 
     def test_empty_string_handled(self):
         """Empty string should produce a valid token, not crash."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         token = _hmac_token("", "PERSON", key)
         assert token.startswith("PERSON_")
-        assert len(token) == len("PERSON_") + 8
+        assert len(token) == len("PERSON_") + 16
 
     def test_timing_consistent(self):
         """Token generation should take roughly constant time
         regardless of input, to prevent timing attacks."""
         import time
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
 
         # Short input
         times_short = []
@@ -379,6 +382,6 @@ class TestHMACAttacks:
 
     def test_deterministic_across_calls(self):
         """Same input + same key must ALWAYS produce same token."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         tokens = [_hmac_token("张三", "PERSON", key) for _ in range(100)]
         assert len(set(tokens)) == 1, "HMAC not deterministic"

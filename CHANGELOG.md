@@ -13,6 +13,9 @@
 
 ### Added
 - `sanitize(df, key=...)` keyword argument.
+- First PyPI release of the `venus_pii.trace` data-flow tracer (`TraceRecorder`,
+  `traced_sanitize`, `traced_restore`) and the EU AI Act test suites, which were
+  merged on GitHub in June 2026 but never published.
 
 ### Docs
 - README: security notice, honest "Known limitations" section; removed the

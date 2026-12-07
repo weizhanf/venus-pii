@@ -90,7 +90,9 @@
 | **Risk Level** | LOW |
 | **EU AI Act** | Art. 15 (accuracy) |
 
-**Description**: HMAC-SHA256 is truncated to 8 hex characters (32 bits). Two different values could produce the same token, causing data loss during restoration.
+**Description**: Up to 0.1.0, HMAC-SHA256 was truncated to 8 hex characters (32 bits). Two different values could produce the same token, causing data loss during restoration.
+
+> **Update (0.1.1, 2026-12-07)**: tokens are now 16 hex characters (64 bits), and a collision raises `ValueError` instead of silently corrupting `restore()`. The analysis below describes the 0.1.0 behaviour.
 
 **Analysis**:
 - 32-bit hash space = 4,294,967,296 possible tokens
@@ -191,9 +193,11 @@
 | **Risk Level** | HIGH |
 | **EU AI Act** | Art. 15 (cybersecurity) |
 
-**Description**: If users do not set the `VENUS_PII_KEY` environment variable, a default key (`venus-pii-default-key`) is used. This default is publicly known (in source code), making all tokens reversible by anyone who reads the source.
+**Description**: Up to 0.1.0, if users did not set the `VENUS_PII_KEY` environment variable, a default key (`venus-pii-default-key`) was used. This default is publicly known (in source code), making all tokens reversible by anyone who reads the source (low-entropy values such as phone numbers can be enumerated).
 
-**Mitigations**:
+> **Update (0.1.1, 2026-12-07) — mitigated**: the built-in default key was removed. Key resolution is `key=` argument → `VENUS_PII_KEY` → a random per-process key, with a runtime warning. Users of 0.1.0 who did not set a key should treat previously shared tokens as reversible.
+
+**Mitigations (0.1.0, historical)**:
 - Documentation warns about setting custom keys in production
 - Default key exists to enable quick prototyping and testing
 
@@ -210,11 +214,11 @@
 |----|------|-----------|--------|-------|--------|
 | RISK-001 | Incomplete PII detection | Medium | High | HIGH | Mitigated (benchmarks) |
 | RISK-002 | HMAC token reversal | Low | High | MEDIUM | Mitigated (crypto tests) |
-| RISK-003 | Hash collisions | Very Low | Medium | LOW | Accepted |
+| RISK-003 | Hash collisions | Very Low | Medium | LOW | Mitigated in 0.1.1 (64-bit + collision guard) |
 | RISK-004 | Language detection bias | Medium | Medium | MEDIUM | Mitigated (bias tests) |
 | RISK-005 | Adversarial evasion | Low | High | MEDIUM | Partially mitigated |
 | RISK-006 | Token map exposure | Medium | High | HIGH | User responsibility |
-| RISK-007 | Default HMAC key | High | Medium | HIGH | Pending mitigation |
+| RISK-007 | Default HMAC key | High | Medium | HIGH | Mitigated in 0.1.1 (default key removed) |
 
 ---
 

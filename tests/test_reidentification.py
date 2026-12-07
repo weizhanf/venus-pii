@@ -29,7 +29,9 @@ import polars as pl
 import pytest
 
 from venus_pii import sanitize, restore
-from venus_pii.guard import _hmac_token, _DEFAULT_HMAC_KEY
+from venus_pii.guard import _hmac_token
+# 0.1.1: the library no longer has a built-in default key; tests use a fixed test key.
+_TEST_KEY = b"venus-pii-test-key"
 
 
 # ============================================================
@@ -90,7 +92,7 @@ class TestBruteForceResistance:
 
         matched = False
         for guess in guesses:
-            if _hmac_token(guess, "PERSON", _DEFAULT_HMAC_KEY) == token:
+            if _hmac_token(guess, "PERSON", _TEST_KEY) == token:
                 matched = True
                 break
 
@@ -149,22 +151,10 @@ class TestKeySensitivity:
             assert t1 != t2, f"Single-bit key change didn't affect token for '{name}'"
 
     def test_sanitize_with_different_keys(self):
-        """Full pipeline: different keys produce different sanitized DataFrames.
-        Note: _DEFAULT_HMAC_KEY is set at import time from VENUS_PII_KEY env var.
-        To test key sensitivity, we patch the module-level constant directly."""
-        import venus_pii.guard as guard
+        """Full pipeline: different keys produce different sanitized DataFrames."""
         df = pl.DataFrame({"姓名": CHINESE_NAMES[:5]})
-
-        original_key = guard._DEFAULT_HMAC_KEY
-
-        guard._DEFAULT_HMAC_KEY = b"key-one"
-        r1 = sanitize(df)
-
-        guard._DEFAULT_HMAC_KEY = b"key-two"
-        r2 = sanitize(df)
-
-        # Restore original
-        guard._DEFAULT_HMAC_KEY = original_key
+        r1 = sanitize(df, key=b"key-one")
+        r2 = sanitize(df, key=b"key-two")
 
         tokens_1 = set(r1.sanitized_df["姓名"].to_list())
         tokens_2 = set(r2.sanitized_df["姓名"].to_list())
@@ -176,12 +166,12 @@ class TestKeySensitivity:
 # ============================================================
 
 class TestCollisionResistance:
-    """HMAC-SHA256 truncated to 8 hex chars (32 bits) should have
+    """HMAC-SHA256 truncated to 16 hex chars (64 bits, since 0.1.1) should have
     negligible collision rate for realistic dataset sizes."""
 
     def test_collision_rate_1000_values(self):
         """Among 1,000 unique values, collision rate should be < 1%."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         values = [f"person_{i}" for i in range(1000)]
         tokens = [_hmac_token(v, "PERSON", key) for v in values]
         unique_tokens = set(tokens)
@@ -195,9 +185,9 @@ class TestCollisionResistance:
 
     def test_collision_rate_100000_values(self):
         """Among 100,000 unique values, check collision statistics.
-        With 32-bit hash space (4B possibilities), birthday paradox
-        predicts ~1.2 collisions at 100k values."""
-        key = _DEFAULT_HMAC_KEY
+        With a 64-bit token space, birthday paradox predicts
+        ~3e-10 collisions at 100k values (0.1.0's 32-bit tokens: ~1.2)."""
+        key = _TEST_KEY
         values = [f"value_{i:06d}" for i in range(100_000)]
         tokens = [_hmac_token(v, "PERSON", key) for v in values]
         unique_tokens = set(tokens)
@@ -205,9 +195,9 @@ class TestCollisionResistance:
         collisions = len(values) - len(unique_tokens)
         collision_rate = collisions / len(values)
 
-        # Birthday paradox expected: n^2 / (2 * 2^32) ≈ 1.16 collisions
+        # Birthday paradox expected: n^2 / (2 * 2^64) ≈ 3e-10 collisions
         # Allow up to 10x expected as safety margin
-        expected_collisions = (len(values) ** 2) / (2 * (2 ** 32))
+        expected_collisions = (len(values) ** 2) / (2 * (2 ** 64))
         print(f"100,000 values: {collisions} collisions "
               f"(expected ~{expected_collisions:.1f}), rate = {collision_rate:.4%}")
 
@@ -217,13 +207,13 @@ class TestCollisionResistance:
 
     def test_no_collisions_in_typical_dataset(self):
         """A typical PII dataset (< 10,000 rows) should have zero collisions."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         names = [f"张{chr(0x4E00 + i)}" for i in range(10_000)]
         tokens = [_hmac_token(n, "PERSON", key) for n in names]
         unique_tokens = set(tokens)
 
         collisions = len(names) - len(unique_tokens)
-        # For 10k values in 32-bit space, expected collisions ≈ 0.01
+        # For 10k values in 64-bit space, expected collisions ≈ 0
         assert collisions <= 2, (
             f"Expected ≤2 collisions in 10k values, got {collisions}"
         )
@@ -238,7 +228,7 @@ class TestStatisticalIndistinguishability:
 
     def test_token_hex_distribution(self):
         """Hex characters in token suffixes should be roughly uniform."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         all_hex_chars = []
         for i in range(10_000):
             token = _hmac_token(f"value_{i}", "PERSON", key)
@@ -260,7 +250,7 @@ class TestStatisticalIndistinguishability:
     def test_token_length_constant(self):
         """All tokens for same category should have identical length
         (no information leakage through length)."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         short_names = ["张", "李"]
         long_names = ["欧阳修远大将军", "上官婉儿公主殿下"]
 
@@ -274,7 +264,7 @@ class TestStatisticalIndistinguishability:
 
     def test_similar_inputs_different_tokens(self):
         """Similar inputs (e.g., 张三 vs 张四) should produce very different tokens."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         t1 = _hmac_token("张三", "PERSON", key)
         t2 = _hmac_token("张四", "PERSON", key)
 
@@ -284,15 +274,15 @@ class TestStatisticalIndistinguishability:
 
         # Count matching hex positions
         matching = sum(1 for a, b in zip(hex1, hex2) if a == b)
-        # With 8 hex chars, random expectation is 0.5 matches
+        # With 16 hex chars, random expectation is 1 match
         assert matching <= 4, (
-            f"Similar inputs produced similar tokens ({matching}/8 chars match)"
+            f"Similar inputs produced similar tokens ({matching}/16 chars match)"
         )
 
     def test_token_ordering_independent_of_value_ordering(self):
         """Alphabetical order of tokens should NOT correlate with
         alphabetical order of original values."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         sorted_names = sorted(CHINESE_NAMES)
         tokens = [_hmac_token(n, "PERSON", key) for n in sorted_names]
 
@@ -316,7 +306,7 @@ class TestStatisticalIndistinguishability:
         # The tokens themselves reveal nothing about which name is which
         for token in token_counts:
             assert token.startswith("PERSON_"), f"Token missing prefix: {token}"
-            assert re.match(r"^PERSON_[0-9a-f]{8}$", token), (
+            assert re.match(r"^PERSON_[0-9a-f]{16}$", token), (
                 f"Token format unexpected: {token}"
             )
 
@@ -331,14 +321,14 @@ class TestTokenFormatSecurity:
     def test_token_prefix_reveals_only_category(self):
         """Token prefix should indicate category (PERSON, PHONE, etc.)
         but nothing about the specific value."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         assert _hmac_token("张三", "PERSON", key).startswith("PERSON_")
         assert _hmac_token("13800138000", "PHONE", key).startswith("PHONE_")
         assert _hmac_token("test@test.com", "EMAIL", key).startswith("EMAIL_")
 
     def test_token_contains_no_original_chars(self):
         """No Chinese characters or original value fragments in tokens."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         for name in CHINESE_NAMES:
             token = _hmac_token(name, "PERSON", key)
             for char in name:
@@ -348,15 +338,15 @@ class TestTokenFormatSecurity:
 
     def test_token_is_pure_ascii(self):
         """Tokens must be pure ASCII (prefix + underscore + hex)."""
-        key = _DEFAULT_HMAC_KEY
+        key = _TEST_KEY
         for name in CHINESE_NAMES + ENGLISH_NAMES:
             token = _hmac_token(name, "PERSON", key)
             assert token.isascii(), f"Non-ASCII token: {token}"
 
     def test_token_regex_format(self):
-        """All tokens must match PREFIX_[0-9a-f]{8} exactly."""
-        key = _DEFAULT_HMAC_KEY
-        pattern = re.compile(r"^[A-Z_]+_[0-9a-f]{8}$")
+        """All tokens must match PREFIX_[0-9a-f]{16} exactly."""
+        key = _TEST_KEY
+        pattern = re.compile(r"^[A-Z_]+_[0-9a-f]{16}$")
 
         for name in CHINESE_NAMES + ENGLISH_NAMES:
             token = _hmac_token(name, "PERSON", key)
