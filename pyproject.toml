@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "venus-pii"
-version = "0.1.0"
+version = "0.1.1"
 description = "Give AI a blindfold before it sees your data. HMAC-SHA256 PII sanitization for DataFrames."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
-authors = [{ name = "Venus Protocol" }]
+authors = [{ name = "weizhanf" }]
 keywords = ["pii", "privacy", "llm", "ai", "hmac", "data-protection", "gdpr", "anonymization"]
 classifiers = [
     "Development Status :: 4 - Beta",

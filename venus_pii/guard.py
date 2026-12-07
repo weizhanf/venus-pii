@@ -20,6 +20,8 @@ import hashlib
 import hmac
 import os
 import re
+import secrets
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -124,7 +126,32 @@ TOKEN_PREFIX: dict[PIICategory, str] = {
     PIICategory.SALARY: "SALARY_BAND",
 }
 
-_DEFAULT_HMAC_KEY = os.environ.get("VENUS_PII_KEY", "venus-pii-default-key").encode("utf-8")
+# Security (0.1.1): there is NO built-in default key any more.
+# 0.1.0 shipped a public fallback key ("venus-pii-default-key"); with a public
+# key, low-entropy values such as phone numbers can be recovered by enumeration.
+# Key resolution order: explicit `key=` argument > VENUS_PII_KEY env var >
+# a random per-process key (secure, but tokens differ across processes).
+TOKEN_HEX_LEN = 16  # 64-bit tokens (0.1.0 used 8 hex = 32 bit -> collisions)
+
+_EPHEMERAL_KEY: Optional[bytes] = None
+
+
+def _resolve_key(key: Optional[bytes | str] = None) -> bytes:
+    global _EPHEMERAL_KEY
+    if key is not None:
+        return key.encode("utf-8") if isinstance(key, str) else key
+    env = os.environ.get("VENUS_PII_KEY")
+    if env:
+        return env.encode("utf-8")
+    if _EPHEMERAL_KEY is None:
+        _EPHEMERAL_KEY = secrets.token_bytes(32)
+        warnings.warn(
+            "venus-pii: no key given and VENUS_PII_KEY is not set; using a random "
+            "per-process key. Tokens will NOT be stable across runs. Set "
+            "VENUS_PII_KEY (or pass key=...) for deterministic tokens.",
+            stacklevel=3,
+        )
+    return _EPHEMERAL_KEY
 
 
 # ============================================================
@@ -172,17 +199,25 @@ def detect_pii_columns(df: pl.DataFrame) -> list[PIIColumnReport]:
 # ============================================================
 
 def _hmac_token(value: str, prefix: str, key: bytes) -> str:
-    digest = hmac.new(key, value.encode("utf-8"), hashlib.sha256).hexdigest()[:8]
+    digest = hmac.new(key, value.encode("utf-8"), hashlib.sha256).hexdigest()[:TOKEN_HEX_LEN]
     return f"{prefix}_{digest}"
 
 
 def _tokenize_column(
     series: pl.Series, prefix: str, hmac_key: Optional[bytes] = None,
 ) -> tuple[pl.Series, dict[str, str]]:
-    key = hmac_key or _DEFAULT_HMAC_KEY
+    key = hmac_key if hmac_key is not None else _resolve_key()
     unique_vals = series.drop_nulls().unique().sort().to_list()
     forward_map = {str(v): _hmac_token(str(v), prefix, key) for v in unique_vals}
-    reverse_map = {token: original for original, token in forward_map.items()}
+    reverse_map: dict[str, str] = {}
+    for original, token in forward_map.items():
+        if token in reverse_map and reverse_map[token] != original:
+            # Never silently corrupt restore(): fail loudly on a token collision.
+            raise ValueError(
+                f"venus-pii: token collision in column {series.name!r}; "
+                "restore() would be ambiguous"
+            )
+        reverse_map[token] = original
     tokenized = series.cast(pl.Utf8, strict=False).map_elements(
         lambda v: forward_map.get(str(v), v) if v is not None else None,
         return_dtype=pl.Utf8,
@@ -220,10 +255,21 @@ def _salary_band(series: pl.Series) -> tuple[pl.Series, dict[str, str]]:
 def sanitize(
     df: pl.DataFrame,
     reports: Optional[list[PIIColumnReport]] = None,
+    *,
+    key: Optional[bytes | str] = None,
 ) -> PIIGuardResult:
-    """Sanitize a DataFrame: detect PII and apply BLOCK/MASK/PASS rules."""
+    """Sanitize a DataFrame: detect PII and apply BLOCK/MASK/PASS rules.
+
+    key: HMAC key. If omitted, VENUS_PII_KEY is used; if that is unset, a random
+    per-process key is generated (tokens then differ between runs).
+    Note: BLOCK columns are dropped and salary columns are banded; neither can
+    be restored by restore().
+    """
     if reports is None:
         reports = detect_pii_columns(df)
+    hmac_key = _resolve_key(key) if any(
+        r.level == PIILevel.MASK and r.category != PIICategory.SALARY for r in reports
+    ) else None
     sanitized = df.clone()
     blocked_columns: list[str] = []
     token_maps: dict[str, dict[str, str]] = {}
@@ -239,7 +285,7 @@ def sanitize(
             if report.category == PIICategory.SALARY:
                 tokenized, rmap = _salary_band(sanitized[col])
             else:
-                tokenized, rmap = _tokenize_column(sanitized[col], prefix)
+                tokenized, rmap = _tokenize_column(sanitized[col], prefix, hmac_key)
             sanitized = sanitized.with_columns(tokenized.alias(col))
             token_maps[col] = rmap
             report.sample_tokens = list(rmap.values())[:5]
